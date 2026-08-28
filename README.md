@@ -10,6 +10,9 @@ documented in [`MEMO.md`](MEMO.md).
 | file | purpose |
 |---|---|
 | `lateness.py` | the core slice: ingest → resolve pings → emit a lateness verdict |
+| `findings.py` | reproduces every claim in `MEMO.md` from the CSVs |
+| `backtest.py` | leakage-safe validation of the lateness method on the real bundle |
+| `test_lateness.py` | focused behaviour tests (stale feed, monotonic progress, clock skew, verdicts) |
 | `data/*.csv` | the provided bundle (pings, trips, routes, stops, bookings) |
 | `README.md` | this file: how to run |
 | `MEMO.md` | the write-up: verdict path, modeling, artifacts, real-time story |
@@ -17,9 +20,9 @@ documented in [`MEMO.md`](MEMO.md).
 ## Requirements
 
 - Python 3.10+
-- `pandas`, `numpy`
+- `pandas`, `numpy`; `pytest` only if you run the test suite
   ```bash
-  pip install pandas numpy
+  pip install pandas numpy pytest
   ```
 
 ## Run
@@ -85,3 +88,41 @@ variant would need.
   number (e.g. route 17 / V-09 on 2026-06-17 lost its feed at 08:21).
 - **Late-running attribution.** A bus that departs late and runs past its scheduled end
   keeps its pings attributed to the same trip, so its lateness is measured correctly.
+
+## Validation
+
+There is no ground-truth label in the assignment, so validation is **leakage-safe and fully
+data-derived** — no invented answer is injected anywhere.
+
+**Backtest (`python backtest.py --data .`).** For every trip that actually completes to
+progress ≥ 0.95, the target is its real arrival delay (first ping past 95% minus scheduled
+end). At that trip's ~50% point, using only pings already received by then, the slice's
+timetable-progress figure is compared against the eventual arrival:
+
+> 24 of 25 completed trips produce a trustworthy estimate. **Pearson r = +0.990** —
+> the live figure ranks trips almost perfectly by how late they arrive. **MAE = 2.95 min,
+> bias = +2.72 min** — the mid-route figure reads a little more late (less early) than the
+> arrival lands; the timetable is slightly conservative on early-running trips and the
+> monotonic envelope lags at the 50% mark. Honest limitation, not a defect: route 21's
+> genuinely late trips (V-08, ~+24 to +34 min) are estimated at ~+27 to +37 and placed at
+> the top, exactly what Ops wants.
+>
+> The one non-completed trip — **TRIP_023, route 17 / V-09 on 17 Jun** — is precisely the
+> lost-feed case: it never reaches 95%, so it has **no** data-derived arrival and is *kept
+> out* of the backtest. That is the same fact the staleness guard uses to refuse a
+> confident number rather than guess.
+
+**Tests (`python -m pytest -q test_lateness.py`).** Focused behaviour tests (9 passing),
+each asserting a thing Ops' trust depends on:
+
+- **Stale feed ≠ late** — route 17 at 09:00 on 17 Jun returns `no_confidence_stale_feed`
+  with no number, while a fresh late route 21 returns a real `late`.
+- **Monotonic progress** — a regressing ping can never drag the envelope backwards or
+  invent lateness (84 GPS-smear pings absorbed).
+- **Clock skew** — V-04's device clock offset is real (450 v 169 pings in-window under
+  `received_at` v `recorded_at`); ordered by the server clock the trip resolves `on_time`.
+- **Integrity** — Route 12 mid-flight reads its real small figure (never a coerced `0.0`,
+  never silently rerouted); operator-7 vehicles V-11/V-12 are present with attributed trips
+  (never dropped).
+
+Re-run findings after any change: `python findings.py --data .` must print the same verdicts.

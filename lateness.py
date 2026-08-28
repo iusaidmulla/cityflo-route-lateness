@@ -121,9 +121,12 @@ def ingest(data_dir):
 # ----------------------------------------------------------------------------
 # Resolve pings to per-vehicle-trip progress
 # ----------------------------------------------------------------------------
-def resolve_pings(pings, trips, geometry):
+def resolve_pings(pings, trips, geometry, clock="received_at"):
     """Return one row per in-trip ping joined to its scheduled trip, with along-route
-    fraction. Ordering clock = received_at.
+    fraction. The ordering/attribution clock is `clock` (default "received_at" = the server
+    ingest clock, which is authoritative: see the V-04 device-skew artifact). Pass
+    clock="recorded_at" only to demonstrate/cross-check what trusting the device clock would
+    do to a skewed vehicle.
 
     Attribution rule: a ping belongs to the trip on that vehicle whose scheduled_start is
     the latest one on or before the ping time (same service date). Using scheduled_start as
@@ -131,13 +134,15 @@ def resolve_pings(pings, trips, geometry):
     end keeps its pings attributed to the same trip instead of being misread as buffer or
     'fell off the map'. No vehicle runs more than one trip per service date, so this is
     unambiguous. Pings before a trip's scheduled_start (depot/pre-trip telemetry) are
-    dropped so an idling, not-yet-departed bus is not read as late."
+    dropped so an idling, not-yet-departed bus is not read as late.
     """
+    if clock not in ("received_at", "recorded_at"):
+        raise ValueError("clock must be 'received_at' or 'recorded_at'")
     trips = trips.copy()
     trips["sstart"] = trips["scheduled_start"]
     trips = trips.sort_values(["vehicle_id", "sstart"])
     rows = []
-    for veh_id, pg in pings.sort_values("received_at").groupby("vehicle_id", sort=True):
+    for veh_id, pg in pings.sort_values(clock).groupby("vehicle_id", sort=True):
         vt = trips[trips["vehicle_id"] == veh_id]
         if vt.empty:
             continue
@@ -145,7 +150,7 @@ def resolve_pings(pings, trips, geometry):
         trip_ids = vt["trip_id"].to_numpy()
         route_ids = vt["route_id"].to_numpy()
         # idx: index of last trip whose sstart <= ping time
-        idx = np.searchsorted(sstarts, pg["received_at"].to_numpy(), side="right") - 1
+        idx = np.searchsorted(sstarts, pg[clock].to_numpy(), side="right") - 1
         for k, i in enumerate(idx):
             if i < 0:
                 continue  # ping before this vehicle's first trip start -> drop
@@ -181,11 +186,23 @@ def trip_progress_series(resolved, trip_id):
 # Lateness verdict for a route + as-of time
 # ----------------------------------------------------------------------------
 def lateness_for_route(data_dir, route_id, as_of, late_threshold_min=5.0,
-                       freshness_min=3.0):
-    p, t, r, s, b = ingest(data_dir)
-    geo = build_route_geometries(s)
+                       freshness_min=3.0, t=None, resolved=None):
+    """Emit a lateness verdict for `route_id` at `as_of` on the provided bundle.
+
+    `data_dir` is used unless `t` and `resolved` are supplied (dependency injection used by
+    the tests/backtest so the expensive ingest+resolve runs once per process instead of once
+    per query). `resolved` may already carry a monotonic `maxfrac` column; if not, it is
+    computed here.
+    """
+    if t is None or resolved is None:
+        p, t, r, s, b = ingest(data_dir)
+        geo = build_route_geometries(s)
+        resolved = resolve_pings(p, t, geo)
+        t = t.copy()
+    if "maxfrac" not in resolved.columns or resolved["maxfrac"].isna().any():
+        resolved = resolved.sort_values(["trip_id", "received_at"]).copy()
+        resolved["maxfrac"] = resolved.groupby("trip_id")["frac"].cummax()
     as_of = pd.Timestamp(as_of)
-    resolved = resolve_pings(p, t, geo)
 
     # Candidate trips for the route: all trips on this route on the as_of service date
     # (or the day whose schedule is relevant). If as_of falls in a trip's window, use it;

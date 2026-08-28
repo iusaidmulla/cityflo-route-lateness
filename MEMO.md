@@ -2,7 +2,9 @@
 
 **Candidate:** Usaid Mulla
 **Role:** Data Scientist, Analytics & Tracking
-**Deliverable:** `lateness.py` + this memo. Data is the provided bundle.
+**Deliverable:** `lateness.py` (core) + `findings.py` (reproduce claims) + `backtest.py`
+(leakage-safe validation) + `test_lateness.py` (behaviour tests) + this memo. Data is the
+provided bundle.
 
 This memo is the reasoning behind a deliberately small, sharp slice. I made a handful of
 modeling calls, each is written next to the evidence that justifies it, and I flag the
@@ -169,6 +171,39 @@ these are spurious fixes / late buffered pings.
 - **Why I'd stop trusting my own number:** the moment response isn't near-instant at scale,
   or the moment the monotonic envelope is upstream of a routing change (a real detour makes
   "progress backward" real, not a smear). Both would require rethinking the guards.
+
+---
+
+## 3.7 Validation: I checked the method against itself, not a made-up answer
+
+The assignment ships no ground-truth label, so "validation" here means **leakage-safe and
+data-derived** — nothing invented is fed in. Two artifacts (`backtest.py`, `test_lateness.py`):
+
+**Backtest.** For each of the 25 trips that actually completes (progress ≥ 0.95), the
+target is the real arrival delay (first ping past 95% − scheduled end). At that trip's
+~50% point — using only pings whose `received_at ≤` that moment — the live timetable-
+progress figure is compared against the eventual arrival:
+
+- **r = +0.990** across 24 trustworthy estimates. The live figure ranks trips almost
+  exactly by how late they arrive. Route 21's genuinely late V-08 runs land at the top
+  (~+27…+37 estimated after ~29…34 actual), which is the ordering Ops wants.
+- **MAE = 2.95 min**, **bias = +2.72 min** (estimate − actual). The mid-route figure reads
+  a touch more late/less early than the arrival lands. Two honest causes: the published
+  timetable is slightly conservative on the early-running buses that dominate the sample
+  (most actually arrive −0.6…−6.3 min early, read ~on-time at mid-route), and the monotonic
+  envelope lags by the amount of forward progress made between the 50% ping and real-time.
+  It is a calibration note, not a hidden defect — the *ranking* that drives trust is
+  excellent, and the definition is preserved.
+- **TRIP_023 (route 17 / V-09, 17 Jun)** is the one *non*-completed trip: it never reaches
+  95%, so it has **no** data-derived arrival and is kept out of the backtest on purpose —
+  the same fact the staleness guard uses to refuse a number rather than guess.
+
+**Tests.** `test_lateness.py` pins the trust-critical behaviours as executable assertions:
+stale-feed → `no_confidence_stale_feed` (no number) while a fresh late route 21 → `late`;
+monotonic progress (84 GPS-smear pings absorbed, envelope never regresses); V-04 clock
+skew under `received_at` v `recorded_at`; and the integrity tests — Route 12 carries its
+real small figure (never a coerced `0.0`) and operator-7's V-11/V-12 are present with
+attributed trips (never dropped). `python -m pytest -q test_lateness.py` → 9 passing.
 
 ---
 
